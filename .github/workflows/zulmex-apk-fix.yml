@@ -1,0 +1,95 @@
+name: Zulmex APK Fix
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare Zulmex v0.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f Zulmex-v0-update.zip ]]; then
+            unzip -oq Zulmex-v0-update.zip
+          fi
+          for f in test.js settings.gradle native.sh parser.cpp app/build.gradle; do
+            if [[ ! -s "$f" ]]; then
+              echo "::error::File $f tidak ditemukan. Unggah Zulmex-v0-update.zip di root repo."
+              exit 1
+            fi
+          done
+          sed -i 's/\r$//' native.sh
+          bash -n native.sh
+          node test.js
+
+      - name: Fetch Luau parser
+        uses: actions/checkout@v4
+        with:
+          repository: luau-lang/luau
+          ref: '0.660'
+          path: luau
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android command line tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK 35 and NDK 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          manager="$(command -v sdkmanager || true)"
+          if [[ -z "$manager" ]]; then
+            manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [[ ! -x "$manager" ]]; then
+            echo "::error::sdkmanager tidak tersedia di $manager"
+            exit 1
+          fi
+          "$manager" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;34.0.0" "ndk;27.2.12479018"
+          test -x "$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          bin="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for arch in aarch64-linux-android armv7a-linux-androideabi x86_64-linux-android; do
+            test -x "$bin/${arch}26-clang++" || { echo "::error::NDK compiler missing for $arch"; exit 1; }
+          done
+
+      - name: Compile and test Luau parser
+        run: |
+          command -v g++
+          bash -ex native.sh
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            test -s "app/src/main/jniLibs/$abi/libzmparse.so"
+          done
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace --console=plain :app:assembleDebug
+
+      - name: Verify APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Zulmex-v0-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify Zulmex-v0-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zulmex-v0-APK
+          path: Zulmex-v0-debug.apk
+          if-no-files-found: error
